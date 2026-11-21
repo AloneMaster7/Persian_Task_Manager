@@ -26,24 +26,6 @@ A lightweight native Windows task manager built with C++ and the Win32 API. No Q
 | D | Low-priority tasks better delegated to someone else |
 | E | No real necessity or importance |
 
-## Add your application icon
-
-Place your Windows icon file, named exactly `icon.ico`, in the same folder as `TaskManager.cpp` and the build scripts:
-
-```text
-Project/
-├── TaskManager.cpp
-├── icon.ico
-├── build.bat
-├── build.sh
-├── README.md
-└── README_FA.md
-```
-
-You do **not** need to create an `.rc` file manually. Both build scripts generate a temporary resource script, compile it with `windres`, link the icon into the executable, and remove the temporary files. The icon is embedded in the EXE, so `icon.ico` is not needed beside the finished executable at runtime.
-
-For best results, use a real Windows ICO file containing multiple sizes (16, 32, 48, and 256 pixels). Renaming a PNG file to `.ico` is not sufficient.
-
 ## Build on Windows
 
 The project targets MSYS2 UCRT64, GCC, and C++11. The UCRT64 GCC toolchain and binutils package (which provides `windres`) are required.
