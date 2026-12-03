@@ -1,57 +1,63 @@
-# Persian Win32 Task Manager
+# Persian Task Manager 1.4.1
 
-A lightweight native Windows task manager built with C++ and the Win32 API. No Qt or heavyweight GUI framework is required.
+A lightweight task manager for Windows, implemented in C++11 with the native Win32 API. This release is based on the no-API v1.4.0 application and fixes Windows executable icon embedding.
 
 ## Features
 
-- Five priority categories (A–E), automatically sorted from highest to lowest priority
-- Add, edit, and delete tasks
-- Double-click a row to edit its title and category
-- Ctrl-click to select multiple tasks; delete selected tasks with the Delete button or `Delete` key
-- Persistent local storage in `tasks.dat` beside the executable
-- Optional run-at-login setting
-- Persian RTL text while preserving the normal (non-mirrored) control layout
-- Custom application icon in the executable, window title bar, and Windows notification area (System Tray)
-- Minimize or close the main window to the System Tray; click the tray icon to restore it
-- Tray context menu for opening the app, opening About, or fully exiting
-- About window with clickable GitHub and Telegram links
+- **A–E priority categories:** organize tasks by consequence and importance.
+- **Automatic saving:** creating, editing, moving to Trash, restoring, and permanently deleting tasks are saved without a manual Save button.
+- **Trash tab:** soft-delete tasks, restore them later, or permanently remove selected items after confirmation.
+- **Per-task progress:** every task has its own blue progress bar. Double-click a task to edit its title, category, and progress from 0% to 100%.
+- **System Tray:** the application uses the small variant of the embedded application icon in the notification area. The existing tray menu can reopen the window, show About, or exit the application. Explorer restarts are handled by re-adding the tray icon.
+- **Startup setting:** enable or disable per-user Windows startup from the Settings window.
+- **Native Windows interface:** no Qt, Electron, .NET, or external UI framework is used.
+- **Legacy data support:** existing `TASKS01` task files can be loaded and migrated to the current `TASKS02` format.
 
-## Priority categories
+## Application icon (important)
 
-| Category | Meaning |
-|---|---|
-| A | Severe consequences if left undone |
-| B | Beneficial to do, but no severe consequences if omitted |
-| C | Minor consequences if left undone |
-| D | Low-priority tasks better delegated to someone else |
-| E | No real necessity or importance |
+Keep these files in the same directory:
+
+```text
+TaskManager.cpp
+app_icon.rc
+icon.ico
+build.bat
+```
+
+`build.bat` compiles `app_icon.rc` with MSYS2 UCRT64 `windres` and links the resulting resource object into `PersianTaskManager.exe`. Resource ID `101` is then loaded by the application for both the window icon and the System Tray icon. This also embeds the icon in the executable so Windows Explorer can display it.
+
+Use a valid Windows `.ico` file. A multi-size icon is recommended (for example 16, 24, 32, 48, 64, 128, and 256 pixels). The actual icon artwork is not included in this source bundle; place your own `icon.ico` beside `build.bat` before building.
 
 ## Build on Windows
 
-The project targets MSYS2 UCRT64, GCC, and C++11. The UCRT64 GCC toolchain and binutils package (which provides `windres`) are required.
+1. Install MSYS2 and the **UCRT64** GCC toolchain.
+2. Ensure these programs exist:
+   - `C:\msys64\ucrt64\bin\g++.exe`
+   - `C:\msys64\ucrt64\bin\windres.exe`
+3. If `windres.exe` is missing, open the MSYS2 UCRT64 terminal and run:
 
-- Run `build.bat` on Windows. It expects MSYS2 at `C:\msys64\ucrt64\bin`.
-- Or open the MSYS2 UCRT64 terminal, change to the project directory, and run:
+   ```bash
+   pacman -S --needed mingw-w64-ucrt-x86_64-binutils
+   ```
 
-```bash
-bash build.sh
-```
+4. Put `icon.ico` in the project folder.
+5. Run `build.bat`.
 
-The output executable is `TaskManager.exe` in the project folder.
+The output is `PersianTaskManager.exe` in the project folder. The script deliberately restricts `PATH` to UCRT64 and Windows system directories to reduce DLL conflicts between MSYS2 environments.
 
-## System Tray behavior
+The `build.sh` script is also provided for a compatible MSYS2 UCRT64 shell and performs the same resource-compilation step.
 
-Minimizing or closing the main window keeps the application running in the notification area next to the clock. Click the tray icon to restore the main window. Right-click it to open the context menu. Choose **Exit** there to terminate the application; if there are unsaved changes, the app asks whether to save them first.
+## Data and compatibility
 
-## Links
+Tasks are stored in `tasks.dat` beside the executable. The application needs write permission for that folder. Back up `tasks.dat` before replacing an older installation or running a format migration for the first time.
 
-- GitHub: https://github.com/AloneMaster7
-- Telegram: https://t.me/AISpecialists_ir
+## Roadmap
 
-## Data storage
+The current release **does not include a public API or authentication system**. A local API and an authentication/authorization layer are planned for a future release. They are not available in this version and should not be assumed to protect or expose task data through an API.
 
-Tasks are stored in `tasks.dat` beside the executable. Keep that file when replacing the executable to retain existing tasks. The task-file format is unchanged.
+## Technology
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+- C++11
+- Native Win32 API and common controls
+- MSYS2 UCRT64 / MinGW-w64 GCC toolchain
+- Windows resource compiler (`windres`) for embedding `icon.ico`

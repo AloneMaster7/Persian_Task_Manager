@@ -11,6 +11,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <functional>
 #include <cstring>
 
 
@@ -23,6 +24,8 @@ struct Task
 {
     std::wstring title;
     wchar_t category; // A, B, C, D or E
+    int progress;      // 0..100
+    bool inTrash;      // soft-delete flag
 };
 
 static HINSTANCE g_instance = NULL;
@@ -37,8 +40,10 @@ static HWND g_addButton = NULL;
 static HWND g_legendLabel = NULL;
 static HWND g_listCaption = NULL;
 static HWND g_list = NULL;
+static HWND g_tabs = NULL;
 static HWND g_deleteButton = NULL;
-static HWND g_saveButton = NULL;
+static HWND g_restoreButton = NULL;
+static HWND g_permanentDeleteButton = NULL;
 static HWND g_statusLabel = NULL;
 static HWND g_settingsButton = NULL;
 static HWND g_aboutButton = NULL;
@@ -54,6 +59,8 @@ static HWND g_aboutTelegramButton = NULL;
 
 static HICON g_appIconBig = NULL;
 static HICON g_appIconSmall = NULL;
+static bool g_appIconBigOwned = false;
+static bool g_appIconSmallOwned = false;
 static bool g_trayIconAdded = false;
 static bool g_trayNoticeShown = false;
 static bool g_mainWasMaximized = false;
@@ -65,8 +72,11 @@ static HWND g_editHeadingLabel = NULL;
 static HWND g_editSubheadingLabel = NULL;
 static HWND g_editTitleLabel = NULL;
 static HWND g_editCategoryLabel = NULL;
+static HWND g_editProgressLabel = NULL;
+static HWND g_editProgressValueLabel = NULL;
 static HWND g_editTitleEdit = NULL;
 static HWND g_editCategoryCombo = NULL;
+static HWND g_editProgressSlider = NULL;
 static HWND g_editSaveButton = NULL;
 static HWND g_editCancelButton = NULL;
 static int g_editTaskIndex = -1;
@@ -89,7 +99,9 @@ static HBRUSH g_headerBrush = NULL;
 static HBRUSH g_whiteBrush = NULL;
 
 static std::vector<Task> g_tasks;
+static std::vector<size_t> g_visibleTaskIndices;
 static std::wstring g_dataPath;
+static int g_currentTab = 0; // 0 = active tasks, 1 = trash
 static bool g_dirty = false;
 static bool g_loadError = false;
 
@@ -98,7 +110,6 @@ static const int ID_CATEGORY_COMBO = 102;
 static const int ID_ADD = 103;
 static const int ID_LIST = 104;
 static const int ID_DELETE = 105;
-static const int ID_SAVE = 106;
 static const int ID_SETTINGS = 107;
 static const int ID_ABOUT = 108;
 static const int ID_TRAY_OPEN = 601;
@@ -113,6 +124,10 @@ static const int ID_EDIT_TITLE = 401;
 static const int ID_EDIT_CATEGORY = 402;
 static const int ID_EDIT_SAVE = 403;
 static const int ID_EDIT_CANCEL = 404;
+static const int ID_RESTORE = 109;
+static const int ID_PERMANENT_DELETE = 110;
+static const int ID_TABS = 111;
+static const int ID_EDIT_PROGRESS = 405;
 
 // A dropdown COMBOBOX HWND must retain enough total height for its list.
 // The closed selection field remains visually compact; the extra height is
@@ -133,19 +148,31 @@ static void LoadApplicationIcons(HINSTANCE instance)
     g_appIconBig = reinterpret_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_APP_RESOURCE), IMAGE_ICON,
         GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    g_appIconBigOwned = (g_appIconBig != NULL);
+
     g_appIconSmall = reinterpret_cast<HICON>(LoadImageW(
         instance, MAKEINTRESOURCEW(IDI_APP_RESOURCE), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    g_appIconSmallOwned = (g_appIconSmall != NULL);
+
+    // A custom icon resource is optional. Fall back to the shared Windows
+    // application icon so the source can be built without an external .ico.
+    if (!g_appIconBig)
+        g_appIconBig = LoadIconW(NULL, IDI_APPLICATION);
+    if (!g_appIconSmall)
+        g_appIconSmall = LoadIconW(NULL, IDI_APPLICATION);
 }
 
 static void DestroyApplicationIcons()
 {
-    if (g_appIconBig)
+    if (g_appIconBig && g_appIconBigOwned)
         DestroyIcon(g_appIconBig);
-    if (g_appIconSmall)
+    if (g_appIconSmall && g_appIconSmallOwned)
         DestroyIcon(g_appIconSmall);
     g_appIconBig = NULL;
     g_appIconSmall = NULL;
+    g_appIconBigOwned = false;
+    g_appIconSmallOwned = false;
 }
 
 static void AddTrayIcon(HWND window)
@@ -470,8 +497,11 @@ static bool SaveTasks()
     if (g_dataPath.empty())
         BuildDataPath();
 
+    // Write to a temporary file first. The previous valid file remains intact
+    // if writing is interrupted or the disk becomes unavailable.
+    const std::wstring temporaryPath = g_dataPath + L".tmp";
     HANDLE file = CreateFileW(
-        g_dataPath.c_str(),
+        temporaryPath.c_str(),
         GENERIC_WRITE,
         0,
         NULL,
@@ -482,25 +512,31 @@ static bool SaveTasks()
     if (file == INVALID_HANDLE_VALUE)
         return false;
 
-    const char magic[8] = { 'T', 'A', 'S', 'K', 'S', '0', '1', '\0' };
+    const char magic[8] = { 'T', 'A', 'S', 'K', 'S', '0', '2', '\0' };
     const DWORD count = static_cast<DWORD>(g_tasks.size());
-    bool ok = WriteExact(file, magic, sizeof(magic)) && WriteExact(file, &count, sizeof(count));
+    bool ok = (g_tasks.size() <= 10000) &&
+              WriteExact(file, magic, sizeof(magic)) &&
+              WriteExact(file, &count, sizeof(count));
 
     for (size_t i = 0; ok && i < g_tasks.size(); ++i)
     {
         const DWORD category = static_cast<DWORD>(g_tasks[i].category - L'A');
         const DWORD length = static_cast<DWORD>(g_tasks[i].title.size());
+        const DWORD progress = static_cast<DWORD>(g_tasks[i].progress);
+        const DWORD deleted = g_tasks[i].inTrash ? 1u : 0u;
 
-        if (length > 10000 || category > 4)
+        if (length == 0 || length > 10000 || category > 4 || progress > 100)
         {
             ok = false;
             break;
         }
 
         ok = WriteExact(file, &category, sizeof(category)) &&
-             WriteExact(file, &length, sizeof(length));
+             WriteExact(file, &length, sizeof(length)) &&
+             WriteExact(file, &progress, sizeof(progress)) &&
+             WriteExact(file, &deleted, sizeof(deleted));
 
-        if (ok && length > 0)
+        if (ok)
             ok = WriteExact(file, g_tasks[i].title.data(), length * sizeof(wchar_t));
     }
 
@@ -510,6 +546,12 @@ static bool SaveTasks()
     CloseHandle(file);
 
     if (ok)
+        ok = MoveFileExW(temporaryPath.c_str(), g_dataPath.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+
+    if (!ok)
+        DeleteFileW(temporaryPath.c_str());
+    else
         g_dirty = false;
 
     return ok;
@@ -539,28 +581,42 @@ static bool LoadTasks()
 
     char magic[8] = { 0 };
     DWORD count = 0;
-    const char expected[8] = { 'T', 'A', 'S', 'K', 'S', '0', '1', '\0' };
+    const char expectedV1[8] = { 'T', 'A', 'S', 'K', 'S', '0', '1', '\0' };
+    const char expectedV2[8] = { 'T', 'A', 'S', 'K', 'S', '0', '2', '\0' };
     bool ok = ReadExact(file, magic, sizeof(magic)) &&
               ReadExact(file, &count, sizeof(count)) &&
-              memcmp(magic, expected, sizeof(expected)) == 0 &&
               count <= 10000;
+    const bool legacyFormat = ok && memcmp(magic, expectedV1, sizeof(expectedV1)) == 0;
+    const bool currentFormat = ok && memcmp(magic, expectedV2, sizeof(expectedV2)) == 0;
+    ok = ok && (legacyFormat || currentFormat);
 
     std::vector<Task> loaded;
+    loaded.reserve(ok ? count : 0);
 
     for (DWORD i = 0; ok && i < count; ++i)
     {
         DWORD category = 0;
         DWORD length = 0;
+        DWORD progress = 0;
+        DWORD deleted = 0;
 
         ok = ReadExact(file, &category, sizeof(category)) &&
-             ReadExact(file, &length, sizeof(length)) &&
-             category <= 4 && length > 0 && length <= 10000;
+             ReadExact(file, &length, sizeof(length));
+
+        if (ok && currentFormat)
+            ok = ReadExact(file, &progress, sizeof(progress)) &&
+                 ReadExact(file, &deleted, sizeof(deleted));
+
+        ok = ok && category <= 4 && length > 0 && length <= 10000 &&
+             progress <= 100 && deleted <= 1;
 
         if (!ok)
             break;
 
         Task task;
         task.category = static_cast<wchar_t>(L'A' + category);
+        task.progress = static_cast<int>(progress);
+        task.inTrash = deleted != 0;
         task.title.assign(length, L'\0');
         ok = ReadExact(file, &task.title[0], length * sizeof(wchar_t));
 
@@ -579,6 +635,15 @@ static bool LoadTasks()
     {
         g_tasks.swap(loaded);
         SortTasksByCategory();
+
+        // Convert the old TASKS01 file immediately. Its tasks start at 0%
+        // progress and none are placed in the trash.
+        if (legacyFormat)
+        {
+            g_dirty = true;
+            if (!SaveTasks())
+                g_dirty = true; // Keep loaded data in memory; retry on next change.
+        }
     }
 
     return ok;
@@ -638,26 +703,64 @@ static void UpdateStatus()
     if (!g_statusLabel)
         return;
 
+    size_t activeCount = 0;
+    size_t trashCount = 0;
+    for (size_t i = 0; i < g_tasks.size(); ++i)
+    {
+        if (g_tasks[i].inTrash)
+            ++trashCount;
+        else
+            ++activeCount;
+    }
+
     std::wstring message;
     if (g_loadError)
-        message = L"فایل ذخیره قبلی قابل خواندن نبود؛ اطلاعات جدید را ذخیره کنید.";
+        message = L"فایل ذخیره قبلی قابل خواندن نبود؛ فایل اصلی دست‌نخورده باقی مانده است.";
     else if (g_dirty)
-        message = L"تغییرات ذخیره نشده است";
+        message = L"ذخیره خودکار ناموفق بود؛ تغییرات هنوز در حافظه هستند.";
     else
-        message = L"اطلاعات ذخیره شده است";
+        message = L"ذخیره خودکار فعال است";
 
-    message += L"    •    تعداد کارها: ";
-    message += ToPersianDigits(g_tasks.size());
+    message += L"    •    فعال: ";
+    message += ToPersianDigits(activeCount);
+    message += L"    •    سطل زباله: ";
+    message += ToPersianDigits(trashCount);
     SetWindowTextW(g_statusLabel, message.c_str());
 }
 
 static void UpdateDeleteButton()
 {
-    if (!g_deleteButton || !g_list)
+    if (!g_list)
         return;
 
-    const int selectedCount = static_cast<int>(ListView_GetSelectedCount(g_list));
-    EnableWindow(g_deleteButton, selectedCount > 0);
+    const bool hasSelection = ListView_GetSelectedCount(g_list) > 0;
+    if (g_currentTab == 0)
+    {
+        if (g_deleteButton)
+        {
+            ShowWindow(g_deleteButton, SW_SHOW);
+            EnableWindow(g_deleteButton, hasSelection ? TRUE : FALSE);
+        }
+        if (g_restoreButton)
+            ShowWindow(g_restoreButton, SW_HIDE);
+        if (g_permanentDeleteButton)
+            ShowWindow(g_permanentDeleteButton, SW_HIDE);
+    }
+    else
+    {
+        if (g_deleteButton)
+            ShowWindow(g_deleteButton, SW_HIDE);
+        if (g_restoreButton)
+        {
+            ShowWindow(g_restoreButton, SW_SHOW);
+            EnableWindow(g_restoreButton, hasSelection ? TRUE : FALSE);
+        }
+        if (g_permanentDeleteButton)
+        {
+            ShowWindow(g_permanentDeleteButton, SW_SHOW);
+            EnableWindow(g_permanentDeleteButton, hasSelection ? TRUE : FALSE);
+        }
+    }
 }
 
 static void RefreshList()
@@ -665,38 +768,46 @@ static void RefreshList()
     if (!g_list)
         return;
 
-    // Rebuild the rows as one operation. This prevents ListView from painting
-    // intermediate, partially rebuilt rows while the backing task vector is
-    // already in its new sorted order.
-    SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
-
-    ListView_DeleteAllItems(g_list);
-
+    g_visibleTaskIndices.clear();
     for (size_t i = 0; i < g_tasks.size(); ++i)
     {
+        if (g_tasks[i].inTrash == (g_currentTab == 1))
+            g_visibleTaskIndices.push_back(i);
+    }
+
+    if (g_listCaption)
+        SetWindowTextW(g_listCaption,
+            g_currentTab == 0 ? L"کارهای فعال" : L"سطل زباله");
+
+    SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g_list);
+
+    for (size_t row = 0; row < g_visibleTaskIndices.size(); ++row)
+    {
+        const Task& task = g_tasks[g_visibleTaskIndices[row]];
         LVITEMW item;
         ZeroMemory(&item, sizeof(item));
         item.mask = LVIF_TEXT;
-        item.iItem = static_cast<int>(i);
+        item.iItem = static_cast<int>(row);
         item.iSubItem = 0;
-        item.pszText = const_cast<LPWSTR>(g_tasks[i].title.c_str());
+        item.pszText = const_cast<LPWSTR>(task.title.c_str());
 
-        const int row = ListView_InsertItem(g_list, &item);
-        if (row >= 0)
+        const int insertedRow = ListView_InsertItem(g_list, &item);
+        if (insertedRow >= 0)
         {
-            // Set the label explicitly after insertion as well. This avoids
-            // relying on the initial LVITEM text pointer for the first column.
             ListView_SetItemText(
-                g_list, row, 0, const_cast<LPWSTR>(g_tasks[i].title.c_str()));
-            const wchar_t* categoryText = CategoryDisplayName(g_tasks[i].category);
-            ListView_SetItemText(g_list, row, 1, const_cast<LPWSTR>(categoryText));
+                g_list, insertedRow, 0, const_cast<LPWSTR>(task.title.c_str()));
+            std::wstring progressText = ToPersianDigits(
+                static_cast<size_t>(task.progress)) + L"٪";
+            ListView_SetItemText(g_list, insertedRow, 1,
+                const_cast<LPWSTR>(progressText.c_str()));
+            const wchar_t* categoryText = CategoryDisplayName(task.category);
+            ListView_SetItemText(g_list, insertedRow, 2,
+                const_cast<LPWSTR>(categoryText));
         }
     }
 
-    // A full rebuild invalidates the old row selection. Explicitly clear it
-    // so a newly inserted first row is not accidentally painted as selected.
     ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-
     SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
     RedrawWindow(g_list, NULL, NULL,
                  RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
@@ -766,9 +877,15 @@ static void LayoutEditWindow(HWND window)
     if (g_editCategoryCombo)
         MoveWindow(g_editCategoryCombo, pad, 196, fieldWidth,
                    CATEGORY_COMBO_WINDOW_HEIGHT, TRUE);
+    if (g_editProgressLabel)
+        MoveWindow(g_editProgressLabel, pad, 425, fieldWidth, 22, TRUE);
+    if (g_editProgressSlider)
+        MoveWindow(g_editProgressSlider, pad + 4, 451, fieldWidth - 8, 36, TRUE);
+    if (g_editProgressValueLabel)
+        MoveWindow(g_editProgressValueLabel, pad, 489, fieldWidth, 22, TRUE);
 
     const int buttonWidth = 132;
-    const int buttonY = 420;
+    const int buttonY = 535;
     if (g_editSaveButton)
         MoveWindow(g_editSaveButton, width - pad - buttonWidth,
                    buttonY, buttonWidth, 38, TRUE);
@@ -820,11 +937,16 @@ static void SaveEditedTask(HWND window)
 
     Task& task = g_tasks[static_cast<size_t>(g_editTaskIndex)];
     const wchar_t category = static_cast<wchar_t>(L'A' + selectedCategory);
-    const bool changed = (task.title != title || task.category != category);
+    const int progress = g_editProgressSlider
+        ? static_cast<int>(SendMessageW(g_editProgressSlider, TBM_GETPOS, 0, 0))
+        : task.progress;
+    const bool changed = (task.title != title || task.category != category ||
+                          task.progress != progress);
     if (changed)
     {
         task.title = title;
         task.category = category;
+        task.progress = (progress < 0) ? 0 : (progress > 100 ? 100 : progress);
         SortTasksByCategory();
         MarkDirty();
         RefreshList();
@@ -844,11 +966,15 @@ static LRESULT CALLBACK EditWindowProc(
         g_editHeadingLabel = CreateLabel(
             window, L"ویرایش کار", SS_RIGHT, 501);
         g_editSubheadingLabel = CreateLabel(
-            window, L"عنوان و دسته‌بندی کار را تغییر دهید.", SS_RIGHT, 502);
+            window, L"عنوان، دسته‌بندی و میزان پیشرفت کار را تغییر دهید.", SS_RIGHT, 502);
         g_editTitleLabel = CreateLabel(
             window, L"عنوان کار", SS_RIGHT, 503);
         g_editCategoryLabel = CreateLabel(
             window, L"دسته‌بندی", SS_RIGHT, 504);
+        g_editProgressLabel = CreateLabel(
+            window, L"میزان پیشرفت کار", SS_RIGHT, 505);
+        g_editProgressValueLabel = CreateLabel(
+            window, L"۰٪", SS_CENTER, 506);
 
         g_editTitleEdit = CreateWindowExW(
             WS_EX_CLIENTEDGE | WS_EX_RTLREADING,
@@ -900,6 +1026,19 @@ static LRESULT CALLBACK EditWindowProc(
             SendMessageW(g_editCategoryCombo, CB_SETDROPPEDWIDTH, 430, 0);
         }
 
+        g_editProgressSlider = CreateWindowExW(
+            0, TRACKBAR_CLASSW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS | TBS_HORZ,
+            0, 0, 10, 30, window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EDIT_PROGRESS)),
+            g_instance, NULL);
+        if (g_editProgressSlider)
+        {
+            SendMessageW(g_editProgressSlider, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+            SendMessageW(g_editProgressSlider, TBM_SETTICFREQ, 10, 0);
+            SendMessageW(g_editProgressSlider, TBM_SETPAGESIZE, 10, 0);
+        }
+
         g_editSaveButton = CreateWindowExW(
             0, L"BUTTON", L"ذخیره تغییرات",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
@@ -914,7 +1053,8 @@ static LRESULT CALLBACK EditWindowProc(
             g_instance, NULL);
 
         HWND controls[] = {
-            g_editTitleEdit, g_editSaveButton, g_editCancelButton
+            g_editTitleEdit, g_editSaveButton, g_editCancelButton,
+            g_editProgressSlider
         };
         for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i)
         {
@@ -931,10 +1071,14 @@ static LRESULT CALLBACK EditWindowProc(
             const int categoryIndex = static_cast<int>(task.category - L'A');
             SendMessageW(g_editCategoryCombo, CB_SETCURSEL,
                          (categoryIndex >= 0 && categoryIndex < 5) ? categoryIndex : 0, 0);
+            SendMessageW(g_editProgressSlider, TBM_SETPOS, TRUE, task.progress);
+            SetWindowTextW(g_editProgressValueLabel,
+                (ToPersianDigits(static_cast<size_t>(task.progress)) + L"٪").c_str());
         }
         else
         {
             SendMessageW(g_editCategoryCombo, CB_SETCURSEL, 0, 0);
+            SendMessageW(g_editProgressSlider, TBM_SETPOS, TRUE, 0);
         }
 
         LayoutEditWindow(window);
@@ -944,6 +1088,18 @@ static LRESULT CALLBACK EditWindowProc(
     case WM_SIZE:
         LayoutEditWindow(window);
         return 0;
+
+    case WM_HSCROLL:
+        if (reinterpret_cast<HWND>(lParam) == g_editProgressSlider &&
+            g_editProgressValueLabel)
+        {
+            const int value = static_cast<int>(SendMessageW(
+                g_editProgressSlider, TBM_GETPOS, 0, 0));
+            SetWindowTextW(g_editProgressValueLabel,
+                (ToPersianDigits(static_cast<size_t>(value)) + L"٪").c_str());
+            return 0;
+        }
+        break;
 
     case WM_ERASEBKGND:
     {
@@ -1030,8 +1186,11 @@ static LRESULT CALLBACK EditWindowProc(
         g_editSubheadingLabel = NULL;
         g_editTitleLabel = NULL;
         g_editCategoryLabel = NULL;
+        g_editProgressLabel = NULL;
+        g_editProgressValueLabel = NULL;
         g_editTitleEdit = NULL;
         g_editCategoryCombo = NULL;
+        g_editProgressSlider = NULL;
         g_editSaveButton = NULL;
         g_editCancelButton = NULL;
         g_editTaskIndex = -1;
@@ -1062,7 +1221,7 @@ static void OpenEditTaskWindow(int taskIndex)
     RECT ownerRect;
     GetWindowRect(g_window, &ownerRect);
     const int windowWidth = 540;
-    const int windowHeight = 510;
+    const int windowHeight = 620;
     const int x = ownerRect.left + ((ownerRect.right - ownerRect.left) - windowWidth) / 2;
     const int y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) - windowHeight) / 2;
 
@@ -1118,44 +1277,59 @@ static void LayoutControls(HWND window)
     MoveWindow(g_taskLabel, editX, 108, editWidth, 20, TRUE);
     MoveWindow(g_categoryLabel, comboX, 108, comboWidth, 20, TRUE);
     MoveWindow(g_taskEdit, editX, 132, editWidth, 36, TRUE);
-    // Do not shrink a drop-down combo to the visible field height. Its HWND
-    // height also reserves the list area; 36px leaves no room for its items.
-    MoveWindow(g_categoryCombo, comboX, 132, comboWidth, CATEGORY_COMBO_WINDOW_HEIGHT, TRUE);
+    MoveWindow(g_categoryCombo, comboX, 132, comboWidth,
+               CATEGORY_COMBO_WINDOW_HEIGHT, TRUE);
     MoveWindow(g_addButton, addX, 132, addWidth, 36, TRUE);
 
     MoveWindow(g_legendLabel, pad + 4, 180, innerWidth - 8, 20, TRUE);
-    MoveWindow(g_listCaption, pad + 12, 211, innerWidth - 24, 24, TRUE);
+    if (g_tabs)
+        MoveWindow(g_tabs, pad + 12, 205, innerWidth - 24, 32, TRUE);
+    MoveWindow(g_listCaption, pad + 12, 240, innerWidth - 24, 24, TRUE);
 
     const int listX = pad + 12;
-    const int listY = 241;
+    const int listY = 267;
     const int listWidth = innerWidth - 24;
     const int listHeight = height - listY - 91;
-    MoveWindow(g_list, listX, listY, listWidth, (listHeight > 120 ? listHeight : 120), TRUE);
+    MoveWindow(g_list, listX, listY, listWidth,
+               (listHeight > 120 ? listHeight : 120), TRUE);
 
     const int buttonY = height - 58;
-    const int saveWidth = 112;
-    const int deleteWidth = 190;
-    const int actionGap = 12;
-    const int saveX = width - pad - saveWidth;
-    const int deleteX = saveX - actionGap - deleteWidth;
     const int settingsWidth = 42;
     const int aboutWidth = 42;
     const int utilityGap = 8;
     const int aboutX = pad + settingsWidth + utilityGap;
     const int statusX = aboutX + aboutWidth + 12;
-    const int statusWidth = deleteX - statusX - actionGap;
+    const int actionGap = 10;
+    const int deleteWidth = 178;
+    const int restoreWidth = 112;
+    const int permanentWidth = 145;
+    const int rightEdge = width - pad;
+    const int deleteX = rightEdge - deleteWidth;
+    const int permanentX = rightEdge - permanentWidth;
+    const int restoreX = permanentX - actionGap - restoreWidth;
+    const int statusEnd = (g_currentTab == 0) ? deleteX : restoreX;
+    const int statusWidth = statusEnd - statusX - 12;
 
-    MoveWindow(g_saveButton, saveX, buttonY, saveWidth, 38, TRUE);
-    MoveWindow(g_deleteButton, deleteX, buttonY, deleteWidth, 38, TRUE);
+    if (g_deleteButton)
+        MoveWindow(g_deleteButton, deleteX, buttonY, deleteWidth, 38, TRUE);
+    if (g_restoreButton)
+        MoveWindow(g_restoreButton, restoreX, buttonY, restoreWidth, 38, TRUE);
+    if (g_permanentDeleteButton)
+        MoveWindow(g_permanentDeleteButton, permanentX, buttonY,
+                   permanentWidth, 38, TRUE);
     MoveWindow(g_settingsButton, pad, buttonY, settingsWidth, 38, TRUE);
     MoveWindow(g_aboutButton, aboutX, buttonY, aboutWidth, 38, TRUE);
-    MoveWindow(g_statusLabel, statusX, height - 53, statusWidth, 28, TRUE);
+    MoveWindow(g_statusLabel, statusX, height - 53,
+               (statusWidth > 60 ? statusWidth : 60), 28, TRUE);
 
     if (g_list)
     {
         const int categoryColumn = 105;
-        ListView_SetColumnWidth(g_list, 1, categoryColumn);
-        ListView_SetColumnWidth(g_list, 0, listWidth - categoryColumn - 4);
+        const int progressColumn = 230;
+        ListView_SetColumnWidth(g_list, 2, categoryColumn);
+        ListView_SetColumnWidth(g_list, 1, progressColumn);
+        ListView_SetColumnWidth(g_list, 0,
+            listWidth - categoryColumn - progressColumn - 4);
     }
 
     InvalidateRect(window, NULL, TRUE);
@@ -1164,6 +1338,16 @@ static void LayoutControls(HWND window)
 static void MarkDirty()
 {
     g_dirty = true;
+    if (SaveTasks())
+    {
+        g_loadError = false;
+    }
+    else if (g_window && IsWindow(g_window))
+    {
+        MessageBoxW(g_window,
+            L"ذخیره خودکار انجام نشد. تغییرات در حافظه باقی مانده‌اند؛ پوشهٔ برنامه را از نظر دسترسی نوشتن بررسی کنید.",
+            L"خطا در ذخیره خودکار", MB_OK | MB_ICONERROR);
+    }
     UpdateStatus();
 }
 
@@ -1172,7 +1356,8 @@ static void AddTask()
     const int length = GetWindowTextLengthW(g_taskEdit);
     if (length <= 0)
     {
-        MessageBoxW(g_window, L"ابتدا عنوان کار را وارد کنید.", L"افزودن کار", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_window, L"ابتدا عنوان کار را وارد کنید.",
+                    L"افزودن کار", MB_OK | MB_ICONINFORMATION);
         SetFocus(g_taskEdit);
         return;
     }
@@ -1183,26 +1368,37 @@ static void AddTask()
 
     if (g_tasks.size() >= 10000)
     {
-        MessageBoxW(g_window, L"حداکثر ۱۰۰۰۰ کار قابل ثبت است.", L"محدودیت برنامه", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_window, L"حداکثر ۱۰۰۰۰ کار (با احتساب سطل زباله) قابل ثبت است.",
+                    L"محدودیت برنامه", MB_OK | MB_ICONINFORMATION);
         return;
     }
-
     if (title.empty())
     {
-        MessageBoxW(g_window, L"عنوان کار نمی‌تواند خالی باشد.", L"افزودن کار", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g_window, L"عنوان کار نمی‌تواند خالی باشد.",
+                    L"افزودن کار", MB_OK | MB_ICONINFORMATION);
         SetFocus(g_taskEdit);
         return;
     }
 
-    const int selectedCategory = static_cast<int>(SendMessageW(g_categoryCombo, CB_GETCURSEL, 0, 0));
+    const int selectedCategory = static_cast<int>(
+        SendMessageW(g_categoryCombo, CB_GETCURSEL, 0, 0));
     if (selectedCategory < 0 || selectedCategory > 4)
         return;
 
     Task task;
     task.title = title;
     task.category = static_cast<wchar_t>(L'A' + selectedCategory);
+    task.progress = 0;
+    task.inTrash = false;
     g_tasks.push_back(task);
     SortTasksByCategory();
+    if (g_currentTab != 0)
+    {
+        g_currentTab = 0;
+        if (g_tabs)
+            TabCtrl_SetCurSel(g_tabs, 0);
+        LayoutControls(g_window);
+    }
 
     MarkDirty();
     RefreshList();
@@ -1210,70 +1406,100 @@ static void AddTask()
     SetFocus(g_taskEdit);
 }
 
-static void DeleteSelectedTask()
+static std::vector<size_t> GetSelectedTaskIndices()
 {
-    if (!g_list || g_tasks.empty())
-        return;
+    std::vector<size_t> selected;
+    if (!g_list)
+        return selected;
 
-    // Collect every selected row first. Erase in descending index order so
-    // removing one row never changes the indices of rows still to be removed.
-    std::vector<int> selectedRows;
     int row = -1;
     while ((row = ListView_GetNextItem(g_list, row, LVNI_SELECTED)) != -1)
     {
-        if (row >= 0 && static_cast<size_t>(row) < g_tasks.size())
-            selectedRows.push_back(row);
+        if (row >= 0 && static_cast<size_t>(row) < g_visibleTaskIndices.size())
+            selected.push_back(g_visibleTaskIndices[static_cast<size_t>(row)]);
     }
+    return selected;
+}
 
-    if (selectedRows.empty())
+static void DeleteSelectedTask()
+{
+    if (g_currentTab != 0)
+        return;
+
+    const std::vector<size_t> selected = GetSelectedTaskIndices();
+    if (selected.empty())
         return;
 
     std::wstring prompt;
-    if (selectedRows.size() == 1)
-    {
-        prompt = L"این کار حذف شود؟\nبا زدن دکمه ذخیره، حذف آن برای همیشه ثبت می‌شود.";
-    }
+    if (selected.size() == 1)
+        prompt = L"این کار به سطل زباله منتقل شود؟\nمی‌توانید بعداً آن را بازگردانید.";
     else
-    {
-        prompt = L"آیا ";
-        prompt += ToPersianDigits(selectedRows.size());
-        prompt += L" کار انتخاب‌شده حذف شوند؟\nبا زدن دکمه ذخیره، حذف آن‌ها برای همیشه ثبت می‌شود.";
-    }
+        prompt = L"آیا " + ToPersianDigits(selected.size()) +
+                 L" کار انتخاب‌شده به سطل زباله منتقل شوند؟\nمی‌توانید بعداً آن‌ها را بازگردانید.";
 
     const int answer = MessageBoxW(
-        g_window,
-        prompt.c_str(),
-        L"حذف کار",
+        g_window, prompt.c_str(), L"انتقال به سطل زباله",
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
-
     if (answer != IDYES)
         return;
 
-    for (std::vector<int>::reverse_iterator it = selectedRows.rbegin();
-         it != selectedRows.rend(); ++it)
-    {
-        g_tasks.erase(g_tasks.begin() + *it);
-    }
+    for (size_t i = 0; i < selected.size(); ++i)
+        if (selected[i] < g_tasks.size())
+            g_tasks[selected[i]].inTrash = true;
 
     MarkDirty();
     RefreshList();
 }
 
-static void SaveAndReport()
+static void RestoreSelectedTasks()
 {
-    if (SaveTasks())
-    {
-        g_loadError = false;
-        UpdateStatus();
-    }
+    if (g_currentTab != 1)
+        return;
+
+    const std::vector<size_t> selected = GetSelectedTaskIndices();
+    if (selected.empty())
+        return;
+
+    for (size_t i = 0; i < selected.size(); ++i)
+        if (selected[i] < g_tasks.size())
+            g_tasks[selected[i]].inTrash = false;
+
+    SortTasksByCategory();
+    MarkDirty();
+    RefreshList();
+}
+
+static void PermanentlyDeleteSelectedTasks()
+{
+    if (g_currentTab != 1)
+        return;
+
+    std::vector<size_t> selected = GetSelectedTaskIndices();
+    if (selected.empty())
+        return;
+
+    std::wstring prompt;
+    if (selected.size() == 1)
+        prompt = L"این کار برای همیشه حذف شود؟\nاین عملیات قابل بازگشت نیست.";
     else
+        prompt = L"آیا " + ToPersianDigits(selected.size()) +
+                 L" کار برای همیشه حذف شوند؟\nاین عملیات قابل بازگشت نیست.";
+
+    const int answer = MessageBoxW(
+        g_window, prompt.c_str(), L"حذف دائمی",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    if (answer != IDYES)
+        return;
+
+    std::sort(selected.begin(), selected.end(), std::greater<size_t>());
+    for (size_t i = 0; i < selected.size(); ++i)
     {
-        MessageBoxW(
-            g_window,
-            L"ذخیره‌سازی انجام نشد. مطمئن شوید پوشه‌ای که فایل اجرایی در آن قرار دارد، قابل نوشتن است.",
-            L"خطا در ذخیره‌سازی",
-            MB_OK | MB_ICONERROR);
+        if (selected[i] < g_tasks.size())
+            g_tasks.erase(g_tasks.begin() + selected[i]);
     }
+
+    MarkDirty();
+    RefreshList();
 }
 
 static void DrawActionButton(const DRAWITEMSTRUCT* item)
@@ -1363,10 +1589,10 @@ static void DrawActionButton(const DRAWITEMSTRUCT* item)
     COLORREF color = COLOR_BLUE;
     if (item->CtlID == ID_ADD)
         color = COLOR_GREEN;
-    else if (item->CtlID == ID_DELETE)
+    else if (item->CtlID == ID_DELETE || item->CtlID == ID_PERMANENT_DELETE)
         color = COLOR_RED;
-    else if (item->CtlID == ID_SAVE)
-        color = COLOR_BLUE;
+    else if (item->CtlID == ID_RESTORE)
+        color = COLOR_GREEN;
 
     if (item->itemState & ODS_DISABLED)
         color = RGB(166, 178, 187);
@@ -1505,24 +1731,27 @@ static void CreateControls(HWND window)
     LVCOLUMNW column;
     ZeroMemory(&column, sizeof(column));
     column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-    // Center the task-title column. Its cells are custom-drawn below, while
-    // this format also keeps the native column metadata consistent.
+    // The middle column is a custom-drawn progress bar.
     column.fmt = LVCFMT_CENTER;
     column.pszText = const_cast<LPWSTR>(L"عنوان کار");
     column.cx = 600;
     ListView_InsertColumn(g_list, 0, &column);
 
-    // Keep the category column right-aligned as before.
+    column.fmt = LVCFMT_CENTER;
+    column.pszText = const_cast<LPWSTR>(L"میزان پیشرفت");
+    column.cx = 230;
+    ListView_InsertColumn(g_list, 1, &column);
+
     column.fmt = LVCFMT_RIGHT;
     column.pszText = const_cast<LPWSTR>(L"دسته‌بندی");
     column.cx = 105;
-    ListView_InsertColumn(g_list, 1, &column);
+    ListView_InsertColumn(g_list, 2, &column);
 
-    // Center the task-title header and preserve the category header alignment.
+    // Center the title/progress headers and right-align the category header.
     HWND headerControl = ListView_GetHeader(g_list);
     if (headerControl)
     {
-        for (int columnIndex = 0; columnIndex < 2; ++columnIndex)
+        for (int columnIndex = 0; columnIndex < 3; ++columnIndex)
         {
             HDITEMW headerItem;
             ZeroMemory(&headerItem, sizeof(headerItem));
@@ -1531,15 +1760,15 @@ static void CreateControls(HWND window)
                              static_cast<WPARAM>(columnIndex),
                              reinterpret_cast<LPARAM>(&headerItem)))
             {
-                if (columnIndex == 0)
-                {
-                    headerItem.fmt &= ~HDF_RIGHT;
-                    headerItem.fmt |= HDF_CENTER;
-                }
-                else
+                if (columnIndex == 2)
                 {
                     headerItem.fmt &= ~HDF_CENTER;
                     headerItem.fmt |= HDF_RIGHT;
+                }
+                else
+                {
+                    headerItem.fmt &= ~HDF_RIGHT;
+                    headerItem.fmt |= HDF_CENTER;
                 }
                 SendMessageW(headerControl, HDM_SETITEMW,
                              static_cast<WPARAM>(columnIndex),
@@ -1548,14 +1777,35 @@ static void CreateControls(HWND window)
         }
     }
 
-    g_deleteButton = CreateActionButton(window, L"حذف کار انتخاب‌شده", ID_DELETE);
-    g_saveButton = CreateActionButton(window, L"ذخیره", ID_SAVE);
+    g_tabs = CreateWindowExW(
+        WS_EX_RTLREADING, WC_TABCONTROLW, L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        0, 0, 10, 32, window,
+        reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_TABS)),
+        g_instance, NULL);
+    if (g_tabs)
+    {
+        TCITEMW tabItem;
+        ZeroMemory(&tabItem, sizeof(tabItem));
+        tabItem.mask = TCIF_TEXT;
+        tabItem.pszText = const_cast<LPWSTR>(L"کارهای فعال");
+        TabCtrl_InsertItem(g_tabs, 0, &tabItem);
+        tabItem.pszText = const_cast<LPWSTR>(L"سطل زباله");
+        TabCtrl_InsertItem(g_tabs, 1, &tabItem);
+        TabCtrl_SetCurSel(g_tabs, 0);
+        if (g_font)
+            SendMessageW(g_tabs, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+    }
+
+    g_deleteButton = CreateActionButton(window, L"انتقال به سطل زباله", ID_DELETE);
+    g_restoreButton = CreateActionButton(window, L"بازگردانی", ID_RESTORE);
+    g_permanentDeleteButton = CreateActionButton(window, L"حذف دائمی", ID_PERMANENT_DELETE);
     g_settingsButton = CreateActionButton(window, L"", ID_SETTINGS);
     g_aboutButton = CreateActionButton(window, L"", ID_ABOUT);
     g_statusLabel = CreateLabel(window, L"", SS_RIGHT, 207);
 
     HWND controls[] = {
-        g_taskEdit, g_list
+        g_taskEdit, g_list, g_tabs
     };
 
     for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); ++i)
@@ -1579,23 +1829,19 @@ static LRESULT HandleListCustomDraw(LPARAM lParam)
     if (draw->nmcd.dwDrawStage == CDDS_PREPAINT)
         return CDRF_NOTIFYITEMDRAW;
 
-    // Draw the complete row ourselves at ITEMPREPAINT instead of depending on
-    // SUBITEM notifications. This is especially important for column zero:
-    // the ListView's native first-column renderer behaves differently from
-    // its other report columns, and could leave Persian task titles invisible.
     if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
     {
-        const int itemIndex = static_cast<int>(draw->nmcd.dwItemSpec);
-        if (itemIndex < 0 || static_cast<size_t>(itemIndex) >= g_tasks.size())
+        const int row = static_cast<int>(draw->nmcd.dwItemSpec);
+        if (row < 0 || static_cast<size_t>(row) >= g_visibleTaskIndices.size())
             return CDRF_DODEFAULT;
 
-        wchar_t storedTitle[10001] = { 0 };
-        ListView_GetItemText(g_list, itemIndex, 0, storedTitle, 10001);
-        const wchar_t* titleText = storedTitle[0] != L'\0'
-            ? storedTitle : g_tasks[itemIndex].title.c_str();
+        const size_t taskIndex = g_visibleTaskIndices[static_cast<size_t>(row)];
+        if (taskIndex >= g_tasks.size())
+            return CDRF_DODEFAULT;
+        const Task& task = g_tasks[taskIndex];
 
         const UINT itemState = ListView_GetItemState(
-            g_list, itemIndex, LVIS_SELECTED | LVIS_FOCUSED);
+            g_list, row, LVIS_SELECTED | LVIS_FOCUSED);
         const bool selected = (itemState & LVIS_SELECTED) != 0;
         HDC dc = draw->nmcd.hdc;
         const int savedDC = SaveDC(dc);
@@ -1604,24 +1850,21 @@ static LRESULT HandleListCustomDraw(LPARAM lParam)
             SelectObject(dc, g_font);
         SetBkMode(dc, TRANSPARENT);
 
-        for (int column = 0; column < 2; ++column)
+        for (int column = 0; column < 3; ++column)
         {
             RECT cellRect;
-            if (!ListView_GetSubItemRect(g_list, itemIndex, column,
+            if (!ListView_GetSubItemRect(g_list, row, column,
                                          LVIR_BOUNDS, &cellRect))
                 continue;
 
-            COLORREF background = RGB(255, 255, 255);
-            COLORREF foreground = COLOR_TEXT;
-            if (selected)
+            COLORREF background = selected
+                ? GetSysColor(COLOR_HIGHLIGHT) : RGB(255, 255, 255);
+            COLORREF foreground = selected
+                ? GetSysColor(COLOR_HIGHLIGHTTEXT) : COLOR_TEXT;
+            if (!selected && column == 2)
             {
-                background = GetSysColor(COLOR_HIGHLIGHT);
-                foreground = GetSysColor(COLOR_HIGHLIGHTTEXT);
-            }
-            else if (column == 1)
-            {
-                background = CategoryBackColor(g_tasks[itemIndex].category);
-                foreground = CategoryTextColor(g_tasks[itemIndex].category);
+                background = CategoryBackColor(task.category);
+                foreground = CategoryTextColor(task.category);
             }
 
             HBRUSH backgroundBrush = CreateSolidBrush(background);
@@ -1637,31 +1880,84 @@ static LRESULT HandleListCustomDraw(LPARAM lParam)
             SelectObject(dc, oldPen);
             DeleteObject(gridPen);
 
-            RECT textRect = cellRect;
-            // Keep a small, symmetric inset so long titles get as much of
-            // the available column width as possible.
-            textRect.left += (column == 0) ? 4 : 8;
-            textRect.right -= (column == 0) ? 4 : 10;
-            textRect.top += 1;
-            textRect.bottom -= 1;
+            if (column == 1)
+            {
+                RECT barRect = cellRect;
+                barRect.left += 12;
+                barRect.right -= 12;
+                const int barHeight = 12;
+                const int centerY = (barRect.top + barRect.bottom) / 2;
+                barRect.top = centerY - barHeight / 2;
+                barRect.bottom = barRect.top + barHeight;
 
-            const wchar_t* cellText = (column == 0)
-                ? titleText
-                : CategoryDisplayName(g_tasks[itemIndex].category);
+                HBRUSH trackBrush = CreateSolidBrush(
+                    selected ? RGB(218, 231, 245) : RGB(229, 239, 248));
+                HPEN trackPen = CreatePen(PS_SOLID, 1,
+                    selected ? RGB(218, 231, 245) : RGB(229, 239, 248));
+                HGDIOBJ oldBrush = SelectObject(dc, trackBrush);
+                oldPen = SelectObject(dc, trackPen);
+                RoundRect(dc, barRect.left, barRect.top,
+                          barRect.right, barRect.bottom, 10, 10);
+                SelectObject(dc, oldBrush);
+                SelectObject(dc, oldPen);
+                DeleteObject(trackBrush);
+                DeleteObject(trackPen);
 
-            SetTextColor(dc, foreground);
-            const UINT textFlags = column == 0
-                ? (DT_CENTER | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE |
-                   DT_END_ELLIPSIS | DT_NOPREFIX)
-                : (DT_RIGHT | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE |
-                   DT_END_ELLIPSIS | DT_NOPREFIX);
-            DrawTextW(dc, cellText, -1, &textRect, textFlags);
+                if (task.progress > 0)
+                {
+                    RECT fillRect = barRect;
+                    const int availableWidth = barRect.right - barRect.left;
+                    int fillWidth = (availableWidth * task.progress) / 100;
+                    if (task.progress > 0 && fillWidth < 7)
+                        fillWidth = 7;
+                    fillRect.right = fillRect.left + fillWidth;
+                    if (fillRect.right > barRect.right)
+                        fillRect.right = barRect.right;
+
+                    HBRUSH fillBrush = CreateSolidBrush(RGB(48, 132, 224));
+                    HPEN fillPen = CreatePen(PS_SOLID, 1, RGB(48, 132, 224));
+                    oldBrush = SelectObject(dc, fillBrush);
+                    oldPen = SelectObject(dc, fillPen);
+                    RoundRect(dc, fillRect.left, fillRect.top,
+                              fillRect.right, fillRect.bottom, 10, 10);
+                    SelectObject(dc, oldBrush);
+                    SelectObject(dc, oldPen);
+                    DeleteObject(fillBrush);
+                    DeleteObject(fillPen);
+                }
+
+                const std::wstring percentage =
+                    ToPersianDigits(static_cast<size_t>(task.progress)) + L"٪";
+                SetTextColor(dc, task.progress >= 50
+                    ? RGB(255, 255, 255) : RGB(25, 71, 112));
+                RECT percentageRect = cellRect;
+                DrawTextW(dc, percentage.c_str(), -1, &percentageRect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+            else
+            {
+                RECT textRect = cellRect;
+                textRect.left += (column == 0) ? 4 : 8;
+                textRect.right -= (column == 0) ? 4 : 10;
+                textRect.top += 1;
+                textRect.bottom -= 1;
+
+                const wchar_t* cellText = (column == 0)
+                    ? task.title.c_str() : CategoryDisplayName(task.category);
+                SetTextColor(dc, foreground);
+                const UINT textFlags = column == 0
+                    ? (DT_CENTER | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE |
+                       DT_END_ELLIPSIS | DT_NOPREFIX)
+                    : (DT_RIGHT | DT_RTLREADING | DT_VCENTER | DT_SINGLELINE |
+                       DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(dc, cellText, -1, &textRect, textFlags);
+            }
         }
 
         if (selected && (itemState & LVIS_FOCUSED))
         {
             RECT focusRect;
-            if (ListView_GetItemRect(g_list, itemIndex, &focusRect, LVIR_BOUNDS))
+            if (ListView_GetItemRect(g_list, row, &focusRect, LVIR_BOUNDS))
             {
                 InflateRect(&focusRect, -3, -2);
                 DrawFocusRect(dc, &focusRect);
@@ -1670,7 +1966,6 @@ static LRESULT HandleListCustomDraw(LPARAM lParam)
 
         if (savedDC != 0)
             RestoreDC(dc, savedDC);
-
         return CDRF_SKIPDEFAULT;
     }
 
@@ -2073,7 +2368,7 @@ static LRESULT CALLBACK AboutWindowProc(
             L"برای مشاهدهٔ کد منبع، پیشنهاد تغییرات یا دنبال‌کردن اخبار پروژه، از پیوندهای زیر استفاده کنید.",
             SS_RIGHT, 713);
         g_aboutVersionLabel = CreateLabel(
-            window, L"نسخهٔ ۱.۳.۰  •  C++ و Native Win32 API", SS_RIGHT, 714);
+            window, L"نسخهٔ ۱.۴.۱  •  C++ و Native Win32 API", SS_RIGHT, 714);
         g_aboutFooterLabel = CreateLabel(
             window, L"از حمایت و مشارکت شما در توسعهٔ پروژه سپاسگزارم.", SS_CENTER, 715);
 
@@ -2250,23 +2545,18 @@ static bool ConfirmExitIfDirty(HWND owner)
     if (!g_dirty)
         return true;
 
-    const int answer = MessageBoxW(
-        owner,
-        L"تغییرات ذخیره نشده‌اند.\nمی‌خواهید پیش از خروج ذخیره شوند؟",
-        L"خروج از برنامه",
-        MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1);
-
-    if (answer == IDCANCEL)
-        return false;
-    if (answer == IDYES && !SaveTasks())
+    if (SaveTasks())
     {
-        MessageBoxW(
-            owner,
-            L"ذخیره‌سازی ناموفق بود. برنامه بسته نمی‌شود تا اطلاعات از دست نرود.",
-            L"خطا در ذخیره‌سازی", MB_OK | MB_ICONERROR);
-        return false;
+        g_loadError = false;
+        UpdateStatus();
+        return true;
     }
-    return true;
+
+    MessageBoxW(
+        owner,
+        L"آخرین تغییرات هنوز ذخیره نشده‌اند و برنامه برای جلوگیری از ازدست‌رفتن اطلاعات بسته نمی‌شود. پوشهٔ برنامه را از نظر دسترسی نوشتن بررسی کنید.",
+        L"ذخیره خودکار ناموفق بود", MB_OK | MB_ICONERROR);
+    return false;
 }
 
 static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -2362,7 +2652,7 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPA
         HGDIOBJ oldBrush = SelectObject(dc, g_whiteBrush);
 
         RoundRect(dc, 18, 98, client.right - 18, 179, 12, 12);
-        RoundRect(dc, 18, 204, client.right - 18, client.bottom - 73, 12, 12);
+        RoundRect(dc, 18, 194, client.right - 18, client.bottom - 73, 12, 12);
 
         SelectObject(dc, oldBrush);
         SelectObject(dc, oldPen);
@@ -2421,9 +2711,13 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             if (HIWORD(wParam) == BN_CLICKED)
                 DeleteSelectedTask();
             return 0;
-        case ID_SAVE:
+        case ID_RESTORE:
             if (HIWORD(wParam) == BN_CLICKED)
-                SaveAndReport();
+                RestoreSelectedTasks();
+            return 0;
+        case ID_PERMANENT_DELETE:
+            if (HIWORD(wParam) == BN_CLICKED)
+                PermanentlyDeleteSelectedTasks();
             return 0;
         case ID_SETTINGS:
             if (HIWORD(wParam) == BN_CLICKED)
@@ -2452,11 +2746,22 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPA
     case WM_NOTIFY:
     {
         LPNMHDR header = reinterpret_cast<LPNMHDR>(lParam);
+        if (header->idFrom == ID_TABS && header->code == TCN_SELCHANGE)
+        {
+            g_currentTab = TabCtrl_GetCurSel(g_tabs);
+            if (g_currentTab < 0 || g_currentTab > 1)
+                g_currentTab = 0;
+            RefreshList();
+            LayoutControls(window);
+            return 0;
+        }
         if (header->idFrom == ID_LIST && header->code == NM_DBLCLK)
         {
             LPNMITEMACTIVATE activate = reinterpret_cast<LPNMITEMACTIVATE>(lParam);
-            if (activate->iItem >= 0)
-                OpenEditTaskWindow(activate->iItem);
+            if (activate->iItem >= 0 &&
+                static_cast<size_t>(activate->iItem) < g_visibleTaskIndices.size())
+                OpenEditTaskWindow(static_cast<int>(
+                    g_visibleTaskIndices[static_cast<size_t>(activate->iItem)]));
             return 0;
         }
         if (header->idFrom == ID_LIST && header->code == NM_CUSTOMDRAW)
@@ -2470,7 +2775,12 @@ static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPA
         {
             LPNMLVKEYDOWN key = reinterpret_cast<LPNMLVKEYDOWN>(lParam);
             if (key->wVKey == VK_DELETE)
-                DeleteSelectedTask();
+            {
+                if (g_currentTab == 0)
+                    DeleteSelectedTask();
+                else
+                    PermanentlyDeleteSelectedTasks();
+            }
             return 0;
         }
         break;
@@ -2517,16 +2827,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand)
     if (!g_appIconBig || !g_appIconSmall)
     {
         DestroyApplicationIcons();
-        MessageBoxW(NULL,
-                    L"بارگذاری آیکون icon.ico ناموفق بود. مطمئن شوید فایل icon.ico کنار فایل اجرایی قرار دارد و هنگام کامپایل به منابع برنامه اضافه شده است.",
-                    L"خطا در بارگذاری آیکون", MB_OK | MB_ICONERROR);
+        MessageBoxW(NULL, L"بارگذاری آیکون برنامه ناموفق بود.",
+                    L"خطا", MB_OK | MB_ICONERROR);
         return 1;
     }
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
 
     INITCOMMONCONTROLSEX commonControls;
     commonControls.dwSize = sizeof(commonControls);
-    commonControls.dwICC = ICC_LISTVIEW_CLASSES;
+    commonControls.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_BAR_CLASSES;
     InitCommonControlsEx(&commonControls);
 
     WNDCLASSEXW windowClass;

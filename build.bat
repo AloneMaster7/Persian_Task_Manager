@@ -1,82 +1,129 @@
 @echo off
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
 
+rem ============================================================
+rem Persian Task Manager v1.4.1
+rem MSYS2 UCRT64 build with an embedded icon resource.
+rem Put icon.ico beside this file before building.
+rem ============================================================
+
+set "PROJECT_DIR=%~dp0"
 set "MSYS2_ROOT=C:\msys64"
 set "UCRT64_BIN=%MSYS2_ROOT%\ucrt64\bin"
 set "GXX=%UCRT64_BIN%\g++.exe"
 set "WINDRES=%UCRT64_BIN%\windres.exe"
-set "SOURCE=%~dp0TaskManager.cpp"
-set "ICON=%~dp0icon.ico"
-set "OUTPUT=%~dp0TaskManager.exe"
-set "TEMP_TAG=PersianTaskManager_%RANDOM%_%RANDOM%"
-set "RESOURCE_RC=%TEMP%\%TEMP_TAG%.rc"
-set "RESOURCE_OBJ=%TEMP%\%TEMP_TAG%.o"
-set "PUSHD_DONE=0"
-set "BUILD_RESULT=1"
 
 if not exist "%GXX%" (
-    echo ERROR: MSYS2 UCRT64 g++ was not found:
-    echo %GXX%
-    echo Check that MSYS2 UCRT64 is installed in C:\msys64.
-    goto cleanup
+    echo [ERROR] UCRT64 compiler was not found:
+    echo         "%GXX%"
+    echo Install the MSYS2 UCRT64 GCC toolchain.
+    pause
+    exit /b 1
 )
 
 if not exist "%WINDRES%" (
-    echo ERROR: windres was not found:
-    echo %WINDRES%
+    echo [ERROR] UCRT64 windres.exe was not found:
+    echo         "%WINDRES%"
     echo Install the MSYS2 UCRT64 binutils package.
-    goto cleanup
+    echo In the UCRT64 terminal, run:
+    echo   pacman -S --needed mingw-w64-ucrt-x86_64-binutils
+    pause
+    exit /b 1
 )
 
-if not exist "%SOURCE%" (
-    echo ERROR: TaskManager.cpp was not found beside build.bat.
-    goto cleanup
+if not exist "%PROJECT_DIR%TaskManager.cpp" (
+    echo [ERROR] TaskManager.cpp was not found beside build.bat.
+    pause
+    exit /b 1
 )
 
-if not exist "%ICON%" (
-    echo ERROR: icon.ico was not found.
-    echo Put your icon file named icon.ico in this project folder.
-    goto cleanup
+if not exist "%PROJECT_DIR%app_icon.rc" (
+    echo [ERROR] app_icon.rc was not found beside build.bat.
+    pause
+    exit /b 1
 )
 
-set "PATH=%UCRT64_BIN%;%MSYS2_ROOT%\usr\bin;%PATH%"
-pushd "%~dp0"
-if errorlevel 1 goto cleanup
-set "PUSHD_DONE=1"
+if not exist "%PROJECT_DIR%icon.ico" (
+    echo [ERROR] icon.ico was not found.
+    echo Place your icon.ico in the same folder as build.bat.
+    echo The icon is required and will be embedded into the EXE.
+    pause
+    exit /b 1
+)
 
-rem Generate a temporary resource script automatically; no manual .rc file is needed.
-for %%I in ("%ICON%") do set "ICON_RC_PATH=%%~fI"
-set "ICON_RC_PATH=%ICON_RC_PATH:\=/%"
-> "%RESOURCE_RC%" echo 101 ICON "%ICON_RC_PATH%"
+rem Isolate PATH to prevent DLL conflicts with MSYS, MINGW64 or other tools.
+set "PATH=%UCRT64_BIN%;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem"
 
-"%WINDRES%" -i "%RESOURCE_RC%" -o "%RESOURCE_OBJ%" -O coff
-if errorlevel 1 goto build_failed
-
+rem Compile the .rc file while the project folder is the working directory,
+rem so the relative path "icon.ico" resolves beside app_icon.rc.
 echo.
-echo Building Persian Win32 Task Manager v1.3.0 with MSYS2 UCRT64...
-"%GXX%" -std=c++11 -O2 -Wall -finput-charset=UTF-8 -mwindows TaskManager.cpp "%RESOURCE_OBJ%" -lcomctl32 -ladvapi32 -lshell32 -static-libgcc -static-libstdc++ -o TaskManager.exe
-if errorlevel 1 goto build_failed
+echo [INFO] Embedding icon.ico into the executable...
+pushd "%PROJECT_DIR%"
+if errorlevel 1 (
+    echo [ERROR] Could not enter the project directory.
+    pause
+    exit /b 1
+)
 
-set "BUILD_RESULT=0"
-echo.
-echo Build successful: %OUTPUT%
-goto cleanup
+"%WINDRES%" -i "app_icon.rc" -o "app_icon_resource.o" --output-format=coff
+set "RESOURCE_RESULT=%ERRORLEVEL%"
+popd
 
-:build_failed
-echo.
-echo Build failed. Review the compiler or windres messages above.
-set "BUILD_RESULT=1"
-
-:cleanup
-if exist "%RESOURCE_RC%" del /q "%RESOURCE_RC%" >nul 2>nul
-if exist "%RESOURCE_OBJ%" del /q "%RESOURCE_OBJ%" >nul 2>nul
-if "%PUSHD_DONE%"=="1" popd
-if "%BUILD_RESULT%"=="0" (
+if not "%RESOURCE_RESULT%"=="0" (
     echo.
-    echo Done.
-) else (
-    echo.
-    echo Could not build the application.
+    echo [ERROR] Icon resource compilation failed.
+    echo Check that icon.ico is a valid Windows .ico file.
+    del /q "%PROJECT_DIR%app_icon_resource.o" 2>nul
+    pause
+    exit /b %RESOURCE_RESULT%
 )
+
+rem Run GCC from its own bin directory so cc1plus loads the matching UCRT64 DLLs.
+pushd "%UCRT64_BIN%"
+if errorlevel 1 (
+    echo [ERROR] Could not enter the UCRT64 bin directory.
+    del /q "%PROJECT_DIR%app_icon_resource.o" 2>nul
+    pause
+    exit /b 1
+)
+
+echo.
+echo [INFO] Using compiler:
+"%GXX%" --version
+if errorlevel 1 (
+    popd
+    del /q "%PROJECT_DIR%app_icon_resource.o" 2>nul
+    echo.
+    echo [ERROR] GCC could not start. The UCRT64 installation may be damaged or mismatched.
+    pause
+    exit /b 1
+)
+
+echo.
+echo [INFO] Building PersianTaskManager.exe ...
+"%GXX%" -std=c++11 -O2 -Wall -Wextra ^
+    -finput-charset=UTF-8 -fexec-charset=UTF-8 -mwindows ^
+    "%PROJECT_DIR%TaskManager.cpp" ^
+    "%PROJECT_DIR%app_icon_resource.o" ^
+    -o "%PROJECT_DIR%PersianTaskManager.exe" ^
+    -lcomctl32 -lshell32 -ladvapi32 -luser32 -lgdi32
+
+set "BUILD_RESULT=%ERRORLEVEL%"
+popd
+
+del /q "%PROJECT_DIR%app_icon_resource.o" 2>nul
+
+if not "%BUILD_RESULT%"=="0" (
+    echo.
+    echo [ERROR] Build failed. See the compiler messages above.
+    pause
+    exit /b %BUILD_RESULT%
+)
+
+echo.
+echo [SUCCESS] Build completed:
+echo %PROJECT_DIR%PersianTaskManager.exe
+echo [SUCCESS] icon.ico is embedded in the EXE and is also used by System Tray.
+echo.
 pause
-endlocal & exit /b %BUILD_RESULT%
+exit /b 0

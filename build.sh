@@ -1,50 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
+cd "$(dirname "$0")"
 
-# Run this script from the MSYS2 UCRT64 terminal.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE="$SCRIPT_DIR/TaskManager.cpp"
-ICON="$SCRIPT_DIR/icon.ico"
-OUTPUT="$SCRIPT_DIR/TaskManager.exe"
-
-if [[ "${MSYSTEM:-}" != "UCRT64" ]]; then
-    echo "Error: open the MSYS2 UCRT64 terminal, then run: bash build.sh" >&2
+if [[ ! -f TaskManager.cpp || ! -f app_icon.rc ]]; then
+    echo "[ERROR] TaskManager.cpp or app_icon.rc is missing." >&2
     exit 1
 fi
-
-for tool in g++ windres cygpath; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "Error: $tool was not found. Install the MSYS2 UCRT64 GCC/binutils toolchain." >&2
-        exit 1
-    fi
-done
-
-if [[ ! -f "$SOURCE" ]]; then
-    echo "Error: TaskManager.cpp was not found beside build.sh." >&2
+if [[ ! -f icon.ico ]]; then
+    echo "[ERROR] icon.ico is missing. Put it beside build.sh." >&2
     exit 1
 fi
-
-if [[ ! -f "$ICON" ]]; then
-    echo "Error: icon.ico was not found. Put your icon file named icon.ico in this project folder." >&2
+command -v windres >/dev/null 2>&1 || {
+    echo "[ERROR] windres was not found. Install the UCRT64 binutils package." >&2
     exit 1
-fi
-
-TEMP_DIR="$(mktemp -d)"
-cleanup() {
-    rm -rf "$TEMP_DIR"
 }
-trap cleanup EXIT
 
-# Create the .rc file only temporarily. You do not need to write or maintain it.
-ICON_WINDOWS_PATH="$(cygpath -m "$ICON")"
-printf '101 ICON "%s"\n' "$ICON_WINDOWS_PATH" > "$TEMP_DIR/app_icon.rc"
-
-windres -i "$TEMP_DIR/app_icon.rc" -o "$TEMP_DIR/app_icon.o" -O coff
-
-echo "Building Persian Win32 Task Manager v1.3.0 with MSYS2 UCRT64..."
-g++ -std=c++11 -O2 -Wall -finput-charset=UTF-8 -mwindows \
-    "$SOURCE" "$TEMP_DIR/app_icon.o" \
-    -lcomctl32 -ladvapi32 -lshell32 \
-    -static-libgcc -static-libstdc++ -o "$OUTPUT"
-
-echo "Build successful: $OUTPUT"
+resource_object="app_icon_resource.o"
+trap 'rm -f "$resource_object"' EXIT
+windres -i app_icon.rc -o "$resource_object" --output-format=coff
+g++ -std=c++11 -O2 -Wall -Wextra \
+    -finput-charset=UTF-8 -fexec-charset=UTF-8 -mwindows \
+    TaskManager.cpp "$resource_object" -o PersianTaskManager.exe \
+    -lcomctl32 -lshell32 -ladvapi32 -luser32 -lgdi32
+printf '\nBuild successful: %s/PersianTaskManager.exe\n' "$PWD"
