@@ -36,6 +36,10 @@ The `build.sh` script is also provided for a compatible MSYS2 UCRT64 shell and p
 
 Tasks are stored in `tasks.dat` beside the executable. The application needs write permission for that folder. Back up `tasks.dat` before replacing an older installation or running a format migration for the first time.
 
+# Links
+
+https://t.me/AISpecialists_ir
+
 ## Technology
 
 - C++11
