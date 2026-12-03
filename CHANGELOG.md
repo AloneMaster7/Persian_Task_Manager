@@ -2,7 +2,7 @@
 
 All notable changes to Persian Task Manager are documented here.
 
-## [1.4.1] - 2026-12-03
+## [1.4.0] - 2026-12-03
 
 ### Fixed
 - Fixed executable icon embedding: `build.bat` now compiles `app_icon.rc` with UCRT64 `windres` and links the generated resource object into the executable.
