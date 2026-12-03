@@ -13,21 +13,6 @@ A lightweight task manager for Windows, implemented in C++11 with the native Win
 - **Native Windows interface:** no Qt, Electron, .NET, or external UI framework is used.
 - **Legacy data support:** existing `TASKS01` task files can be loaded and migrated to the current `TASKS02` format.
 
-## Application icon (important)
-
-Keep these files in the same directory:
-
-```text
-TaskManager.cpp
-app_icon.rc
-icon.ico
-build.bat
-```
-
-`build.bat` compiles `app_icon.rc` with MSYS2 UCRT64 `windres` and links the resulting resource object into `PersianTaskManager.exe`. Resource ID `101` is then loaded by the application for both the window icon and the System Tray icon. This also embeds the icon in the executable so Windows Explorer can display it.
-
-Use a valid Windows `.ico` file. A multi-size icon is recommended (for example 16, 24, 32, 48, 64, 128, and 256 pixels). The actual icon artwork is not included in this source bundle; place your own `icon.ico` beside `build.bat` before building.
-
 ## Build on Windows
 
 1. Install MSYS2 and the **UCRT64** GCC toolchain.
