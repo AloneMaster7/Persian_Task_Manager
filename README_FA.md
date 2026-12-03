@@ -48,3 +48,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-binutils
 - Native Win32 API و Common Controls
 - کامپایلر GCC در MSYS2 UCRT64
 - ابزار `windres` برای جاسازی `icon.ico` در فایل اجرایی
+
+# لینک ها
+
+https://t.me/AISpecialists_ir
