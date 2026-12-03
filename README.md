@@ -1,4 +1,4 @@
-# Persian Task Manager 1.4.1
+# Persian Task Manager 1.4.0
 
 A lightweight task manager for Windows, implemented in C++11 with the native Win32 API. This release is based on the no-API v1.4.0 application and fixes Windows executable icon embedding.
 
